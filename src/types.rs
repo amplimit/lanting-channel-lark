@@ -26,6 +26,73 @@ pub enum ChannelFrame {
     /// Gateway -> adapter, asked for with `writing=true` on the upgrade
     /// (lanting issue #325): a reply as it is being written.
     Writing(ChannelWriting),
+    /// Gateway -> adapter, asked for with `managed=true` on the upgrade
+    /// (lanting issue #519): the chat app's settings and secrets, right
+    /// after `Commands`, and again whenever they change.
+    Settings(ChannelSettings),
+    /// Adapter -> gateway, in managed mode: how its side of Lark is doing.
+    Status(ChannelStatus),
+}
+
+/// The settings of a chat app the gateway keeps (lanting issue #519).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelSettings {
+    pub account_id: String,
+    /// The chat app's revision these were read at: greater in each one
+    /// sent after, though not by one.
+    pub revision: u64,
+    /// The fields that are not secret: `app_id`, and `domain`, `lark` or
+    /// `feishu`.
+    #[serde(default)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    /// The secrets that are set, by field: `app_secret`. Empty when
+    /// `withheld`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secrets: std::collections::BTreeMap<String, String>,
+    /// Why the gateway left the secrets out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
+}
+
+// The secrets are not shown, in a log or a panic: only their names.
+impl std::fmt::Debug for ChannelSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelSettings")
+            .field("account_id", &self.account_id)
+            .field("revision", &self.revision)
+            .field("settings", &self.settings)
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("withheld", &self.withheld)
+            .finish()
+    }
+}
+
+/// How the adapter's side of Lark is doing, for the chat app's page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelStatus {
+    pub account_id: String,
+    pub state: ChannelState,
+    /// What went wrong, for `auth_failed` and `failed`, as the operator
+    /// should read it. Never a secret nor a token got with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The revision of the settings the adapter runs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelState {
+    /// Connecting to Lark, or connecting again.
+    Connecting,
+    /// Connected: events come and replies go.
+    Connected,
+    /// Lark refused the app's id or secret.
+    AuthFailed,
+    /// Anything else that keeps the adapter from Lark: a setting or secret
+    /// missing, Lark not reachable.
+    Failed,
 }
 
 /// A reply as it is being written: shown in a card updated as it comes,

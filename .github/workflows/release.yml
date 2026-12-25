@@ -102,6 +102,10 @@ jobs:
             || { echo "::error::$bin is not statically linked"; exit 1; }
           if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
             "$bin" --version
+            # `lanting channel install` reads it: the build runs in managed mode.
+            "$bin" --capabilities
+            "$bin" --capabilities | grep -qx '{"managed":1}' \
+              || { echo "::error::$bin --capabilities does not say managed"; exit 1; }
           fi
 
       - name: package
@@ -141,6 +145,41 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: sign the archives with minisign
+        # Each archive of a tag gets <archive>.minisig, which `lanting
+        # channel install` checks with the public key Lanting ships. An
+        # official release is always signed: without MINISIGN_SECRET_KEY (the
+        # text of the secret key file) in the repository's secrets, the
+        # release fails. MINISIGN_PASSWORD is the key's password, empty for a
+        # key without one.
+        if: github.ref_type == 'tag'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set: a release is not published unsigned"
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          umask 077
+          key="$RUNNER_TEMP/minisign.key"
+          public="$RUNNER_TEMP/minisign.pub"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          for archive in dist/*.tar.gz; do
+            printf '%s\n' "$MINISIGN_PASSWORD" \
+              | minisign -S -s "$key" -m "$archive" -t "$(basename "$archive") $TAG"
+          done
+          # What was signed verifies with the key's public half.
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -R -s "$key" -p "$public"
+          for archive in dist/*.tar.gz; do
+            minisign -V -p "$public" -m "$archive"
+          done
+          ls -lh dist
 
       - name: create the release, or upload to the one that exists
         env:
