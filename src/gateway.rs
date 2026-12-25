@@ -29,6 +29,27 @@ impl Gateway {
     /// For the gateway whose WebSocket is at `ws_url`, as `lanting_gateway`
     /// names it.
     pub fn new(ws_url: &str, token: &str, channel: &str, account: &str) -> Result<Self> {
+        Self::with(ws_url, None, token, channel, account)
+    }
+
+    /// For the gateway listening on the Unix socket `socket` (an adapter the
+    /// gateway runs, lanting issue #519): its file paths are there too.
+    pub fn over_socket(
+        socket: &std::path::Path,
+        token: &str,
+        channel: &str,
+        account: &str,
+    ) -> Result<Self> {
+        Self::with("ws://localhost", Some(socket), token, channel, account)
+    }
+
+    fn with(
+        ws_url: &str,
+        socket: Option<&std::path::Path>,
+        token: &str,
+        channel: &str,
+        account: &str,
+    ) -> Result<Self> {
         let mut base = url::Url::parse(ws_url)
             .with_context(|| format!("parse lanting_gateway URL {ws_url:?}"))?;
         let scheme = match base.scheme() {
@@ -41,11 +62,21 @@ impl Gateway {
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .timeout(Duration::from_secs(180))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("build reqwest client")?;
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(socket) = socket {
+            #[cfg(unix)]
+            {
+                http = http.unix_socket(socket);
+            }
+            #[cfg(not(unix))]
+            bail!(
+                "{} is a Unix socket, which this system has not",
+                socket.display()
+            );
+        }
+        let http = http.build().context("build reqwest client")?;
         Ok(Self {
             http,
             base,

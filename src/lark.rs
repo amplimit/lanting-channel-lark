@@ -61,6 +61,26 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Lark refused the app's id or secret for a `tenant_access_token`: its code
+/// and message.
+#[derive(Debug)]
+pub struct TokenRefused {
+    pub code: i64,
+    pub msg: String,
+}
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tenant_access_token failed: code={} msg={}",
+            self.code, self.msg
+        )
+    }
+}
+
+impl std::error::Error for TokenRefused {}
+
 /// Lark said to slow down, and the call was not to wait: how long it asks.
 #[derive(Debug)]
 pub struct SlowDown(pub Duration);
@@ -190,11 +210,11 @@ impl LarkClient {
             .await
             .context("decode tenant_access_token response")?;
         if resp.code != 0 || resp.tenant_access_token.is_empty() {
-            bail!(
-                "tenant_access_token failed: code={} msg={}",
-                resp.code,
-                resp.msg
-            );
+            return Err(TokenRefused {
+                code: resp.code,
+                msg: resp.msg,
+            }
+            .into());
         }
         *self.token.write().await = resp.tenant_access_token;
         Ok(resp.expire)
@@ -893,8 +913,12 @@ fn card_sequence() -> u64 {
 
 /// Spawn the proactive token refresher. Refreshes `TOKEN_REFRESH_MARGIN`
 /// before each token's stated expiry; on failure retries soon. Runs for
-/// the process lifetime.
-pub fn spawn_token_refresher(client: Arc<LarkClient>, initial_expire_s: u64) {
+/// the process lifetime. What fails, and its mending, go to `report`.
+pub fn spawn_token_refresher(
+    client: Arc<LarkClient>,
+    initial_expire_s: u64,
+    report: crate::managed::Report,
+) {
     tokio::spawn(async move {
         let mut next = sleep_for(initial_expire_s);
         loop {
@@ -902,10 +926,12 @@ pub fn spawn_token_refresher(client: Arc<LarkClient>, initial_expire_s: u64) {
             match client.refresh_token().await {
                 Ok(expire) => {
                     debug!(expire_s = expire, "refreshed Lark tenant_access_token");
+                    report.token(None);
                     next = sleep_for(expire);
                 }
                 Err(e) => {
                     warn!(error = %e, "Lark token refresh failed; retrying soon");
+                    report.token(Some(&e));
                     next = TOKEN_RETRY_BACKOFF;
                 }
             }

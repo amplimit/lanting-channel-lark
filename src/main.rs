@@ -21,6 +21,11 @@
 //! as images or files, their captions after them; replies shown as they
 //! are written ([`live`]), in a card updated in place with a Stop button;
 //! a `Typing` reaction on each message while its reply is due.
+//!
+//! Started by the gateway, without `--config` and with `LANTING_MANAGED`
+//! set, it runs in managed mode ([`managed`], lanting issue #519): the
+//! gateway sends it the app's settings and secrets, and it tells the gateway
+//! how its side of Lark is doing.
 
 #![forbid(unsafe_code)]
 
@@ -33,10 +38,12 @@ mod lanting_ws;
 mod lark;
 mod live;
 mod longconn;
+mod managed;
 mod types;
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,6 +61,9 @@ use crate::lanting_ws::{WsClient, WsConfig};
 use crate::lark::{LarkClient, Sent};
 use crate::types::{ChannelFrame, ChannelMessageContent, ChannelOutbound};
 
+/// Where the config file is when `--config` does not say.
+const DEFAULT_CONFIG: &str = "/etc/lanting-channel-lark/config.toml";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "lanting-channel-lark",
@@ -61,28 +71,55 @@ use crate::types::{ChannelFrame, ChannelMessageContent, ChannelOutbound};
     version
 )]
 struct Cli {
-    /// Path to the daemon's TOML config file (see README).
-    #[arg(
-        long,
-        env = "LANTING_LARK_CONFIG",
-        default_value = "/etc/lanting-channel-lark/config.toml"
-    )]
-    config: PathBuf,
+    /// Path to the daemon's TOML config file (see README); default
+    /// `/etc/lanting-channel-lark/config.toml`. Without it, and with
+    /// `LANTING_MANAGED` set, the daemon runs in managed mode: the gateway
+    /// gives it its settings.
+    #[arg(long, env = "LANTING_LARK_CONFIG")]
+    config: Option<PathBuf>,
     /// Where the daemon keeps the last reply it delivered, to resume from
     /// after a restart. Defaults to `<account_id>.state.json` in systemd's
     /// `StateDirectory`, else next to the config file.
     #[arg(long, env = "LANTING_LARK_STATE")]
     state: Option<PathBuf>,
+    /// Print what this build can do, as JSON (`{"managed": 1}`: it runs in
+    /// managed mode), and exit.
+    #[arg(long)]
+    capabilities: bool,
+}
+
+/// What this build can do, for `lanting channel install`.
+fn capabilities() -> Value {
+    json!({ "managed": 1 })
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    init_tracing();
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let cfg = Config::load(&cli.config)
-        .with_context(|| format!("loading config from {}", cli.config.display()))?;
+    if cli.capabilities {
+        println!("{}", capabilities());
+        return Ok(ExitCode::SUCCESS);
+    }
+    init_tracing();
+    match cli.config {
+        None if managed::requested() => managed::main(cli.state).await,
+        config => {
+            let config = config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
+            from_config(cli.state, &config).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Run with the config file at `path`.
+async fn from_config(state: Option<PathBuf>, path: &Path) -> Result<()> {
+    let cfg =
+        Config::load(path).with_context(|| format!("loading config from {}", path.display()))?;
+    if managed::requested() {
+        warn!("LANTING_MANAGED is set, but so is a config file: running from the config file");
+    }
     info!(
-        config = %cli.config.display(),
+        config = %path.display(),
         gateway = %cfg.lanting_gateway,
         lark = %cfg.lark_base_url,
         channel = %cfg.channel_id,
@@ -99,7 +136,7 @@ async fn main() -> Result<()> {
     )
     .await
     .context("Lark client init")?;
-    lark::spawn_token_refresher(lark.clone(), expire);
+    lark::spawn_token_refresher(lark.clone(), expire, managed::Report::default());
 
     say_unused(&cfg);
     let gateway = Gateway::new(
@@ -109,17 +146,9 @@ async fn main() -> Result<()> {
         &cfg.account_id,
     )
     .context("lanting gateway client init")?;
-    let out = Out {
-        lark: lark.clone(),
-        gateway: gateway.clone(),
-        working: events::Working::new(lark.clone()),
-        cards: Arc::default(),
-    };
 
-    let state = state_path(&cli, &cfg.account_id);
+    let state = state_path(state, path.parent(), &cfg.account_id);
     group::keep_beside(state.as_deref());
-    tokio::spawn(group::learn_bot(lark.clone()));
-    tokio::spawn(group::keep_scopes(lark.clone()));
     let delivered = Arc::new(lanting_ws::Delivered::load(state, &cfg.account_id));
     let ws = WsClient::spawn(WsConfig {
         gateway_url: cfg.lanting_gateway.clone(),
@@ -127,7 +156,91 @@ async fn main() -> Result<()> {
         channel_id: cfg.channel_id.clone(),
         account_id: cfg.account_id.clone(),
         delivered: Arc::clone(&delivered),
+        socket: None,
+        managed: false,
     });
+    let transport = match cfg.events {
+        Events::LongConnection => Transport::LongConnection(longconn::LongConnConfig {
+            base_url: cfg.lark_base_url.clone(),
+            app_id: cfg.app_id.clone(),
+            app_secret: cfg.app_secret.clone(),
+            report: managed::Report::default(),
+        }),
+        Events::Webhook => Transport::Webhook(cfg.webhook_listen.clone()),
+    };
+    run_sides(Sides {
+        lark,
+        gateway,
+        delivered,
+        ws,
+        early: Vec::new(),
+        account_id: cfg.account_id.clone(),
+        verification_token: cfg.verification_token.clone(),
+        encrypt_key: cfg.encrypt_key.clone(),
+        transport,
+        managed: None,
+    })
+    .await?;
+    Ok(())
+}
+
+/// How Lark's events come.
+enum Transport {
+    /// Over Lark's long connection.
+    LongConnection(longconn::LongConnConfig),
+    /// To the webhook server, listening at this address.
+    Webhook(String),
+}
+
+/// What the daemon's two sides take, once Lark's side can start.
+struct Sides {
+    lark: Arc<LarkClient>,
+    gateway: Gateway,
+    delivered: Arc<lanting_ws::Delivered>,
+    ws: WsClient,
+    /// What the gateway sent before Lark's side started: taken first.
+    early: Vec<ChannelFrame>,
+    account_id: String,
+    verification_token: Option<String>,
+    encrypt_key: Option<String>,
+    transport: Transport,
+    /// In managed mode: the settings run with, and where the status goes.
+    managed: Option<managed::Managed>,
+}
+
+/// Why the daemon stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// Asked to, or one of its sides ended.
+    Stopped,
+    /// The gateway sent other settings, of this revision, than those it
+    /// runs with: started again, it runs with them.
+    Settings(u64),
+}
+
+/// Run both sides, Lark's events to the gateway and the gateway's replies to
+/// Lark, until the daemon is to stop.
+async fn run_sides(sides: Sides) -> Result<Ended> {
+    let Sides {
+        lark,
+        gateway,
+        delivered,
+        ws,
+        early,
+        account_id,
+        verification_token,
+        encrypt_key,
+        transport,
+        managed,
+    } = sides;
+    let out = Out {
+        lark: lark.clone(),
+        gateway: gateway.clone(),
+        working: events::Working::new(lark.clone()),
+        cards: Arc::default(),
+    };
+    tokio::spawn(group::learn_bot(lark.clone()));
+    tokio::spawn(group::keep_scopes(lark.clone()));
     let WsClient {
         outbound_tx,
         inbound_rx,
@@ -136,54 +249,60 @@ async fn main() -> Result<()> {
     // Inbound: Lark's events, by the transport configured, become
     // ChannelFrame::Inbound.
     let incoming = Incoming {
-        lark: lark.clone(),
+        lark,
         gateway,
         delivered: Arc::clone(&delivered),
         working: out.working.clone(),
         cards: Arc::clone(&out.cards),
         people: Arc::default(),
         outbound_tx: outbound_tx.clone(),
-        account_id: cfg.account_id.clone(),
+        account_id,
         seq: Arc::new(AtomicU64::new(1)),
         seen: Arc::default(),
         chats: Arc::default(),
-        verification_token: cfg.verification_token.clone(),
-        encrypt_key: cfg.encrypt_key.clone(),
+        verification_token,
+        encrypt_key,
     };
-    let inbound_task = match cfg.events {
-        Events::LongConnection => tokio::spawn(async move {
-            longconn::run(
-                longconn::LongConnConfig {
-                    base_url: cfg.lark_base_url.clone(),
-                    app_id: cfg.app_id.clone(),
-                    app_secret: cfg.app_secret.clone(),
-                },
-                incoming,
-            )
-            .await;
+    let inbound_task = match transport {
+        Transport::LongConnection(cfg) => tokio::spawn(async move {
+            longconn::run(cfg, incoming).await;
             Ok(())
         }),
-        Events::Webhook => {
-            let listener = tokio::net::TcpListener::bind(&cfg.webhook_listen)
+        Transport::Webhook(listen) => {
+            let listener = tokio::net::TcpListener::bind(&listen)
                 .await
-                .with_context(|| format!("binding webhook listener on {}", cfg.webhook_listen))?;
-            info!(addr = %cfg.webhook_listen, "webhook server listening on POST /webhook");
+                .with_context(|| format!("binding webhook listener on {listen}"))?;
+            info!(addr = %listen, "webhook server listening on POST /webhook");
             tokio::spawn(async move { axum::serve(listener, events::router(incoming)).await })
         }
     };
 
     // Outbound: lanting → Lark.
-    let outbound_task = tokio::spawn(lanting_outbound_loop(out, inbound_rx, delivered));
+    let outbound_task = tokio::spawn(lanting_outbound_loop(
+        out, inbound_rx, early, delivered, managed,
+    ));
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => info!("received Ctrl-C, shutting down"),
-        r = inbound_task => warn!(result = ?r, "Lark events stopped coming unexpectedly"),
-        r = outbound_task => warn!(result = ?r, "lanting outbound loop exited unexpectedly"),
-    }
+    let ended = tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("received Ctrl-C, shutting down");
+            Ended::Stopped
+        }
+        r = inbound_task => {
+            warn!(result = ?r, "Lark events stopped coming unexpectedly");
+            Ended::Stopped
+        }
+        r = outbound_task => match r {
+            Ok(Ok(Ended::Settings(revision))) => Ended::Settings(revision),
+            r => {
+                warn!(result = ?r, "lanting outbound loop exited unexpectedly");
+                Ended::Stopped
+            }
+        },
+    };
     drop(outbound_tx);
     // A thread first seen in the last moment before stopping is kept too.
     group::write_threads();
-    Ok(())
+    Ok(ended)
 }
 
 /// Say the settings a config may still have that are no longer used: voice
@@ -199,16 +318,16 @@ fn say_unused(cfg: &Config) {
     }
 }
 
-/// Where the last reply delivered is kept, to resume from: `--state`, else
-/// in systemd's `StateDirectory` (the first, when there are several), else
-/// next to the config file.
-fn state_path(cli: &Cli, account_id: &str) -> Option<PathBuf> {
-    cli.state.clone().or_else(|| {
+/// Where the last reply delivered is kept, to resume from: `state`
+/// (`--state`), else in systemd's `StateDirectory` (the first, when there
+/// are several), else in `beside` (the config file's directory).
+fn state_path(state: Option<PathBuf>, beside: Option<&Path>, account_id: &str) -> Option<PathBuf> {
+    state.or_else(|| {
         let dir = std::env::var("STATE_DIRECTORY")
             .ok()
             .and_then(|dirs| dirs.split(':').next().map(PathBuf::from))
             .filter(|dir| !dir.as_os_str().is_empty())
-            .or_else(|| cli.config.parent().map(std::path::Path::to_path_buf))?;
+            .or_else(|| beside.map(Path::to_path_buf))?;
         Some(lanting_ws::Delivered::file_in(&dir, account_id))
     })
 }
@@ -236,16 +355,28 @@ struct Out {
 /// gateway's commands are said in the log, for the bot's menu, which Lark
 /// lets be set up on the Developer Console only; they and whether the
 /// gateway takes group messages are noted for those. Other frame kinds are
-/// logged and ignored.
+/// logged and ignored. The frames of `early` come first. In managed mode, a
+/// newer `Settings` that is not what the daemon runs with ends it, to be
+/// started again with them.
 async fn lanting_outbound_loop(
     out: Out,
     mut inbound_rx: tokio::sync::mpsc::Receiver<ChannelFrame>,
+    early: Vec<ChannelFrame>,
     delivered: Arc<lanting_ws::Delivered>,
-) -> Result<()> {
+    mut managed: Option<managed::Managed>,
+) -> Result<Ended> {
     let chats = Chats::new(out, delivered);
     // The commands last said, so a reconnect does not say them again.
     let mut menu: Option<Vec<types::ChannelCommand>> = None;
-    while let Some(frame) = inbound_rx.recv().await {
+    let mut early = early.into_iter();
+    loop {
+        let frame = if let Some(frame) = early.next() {
+            frame
+        } else if let Some(frame) = inbound_rx.recv().await {
+            frame
+        } else {
+            break;
+        };
         match frame {
             ChannelFrame::Outbound(o) => chats.outbound(o),
             ChannelFrame::Writing(w) => chats.writing(w),
@@ -269,10 +400,21 @@ async fn lanting_outbound_loop(
                 warn!("dropping Resume frame from gateway (wrong direction)");
             }
             ChannelFrame::Ping => warn!("Ping from gateway not yet handled; ignoring"),
+            ChannelFrame::Settings(settings) => match managed.as_mut() {
+                Some(managed) => {
+                    if managed.take(&settings) == managed::Taken::Restart {
+                        return Ok(Ended::Settings(settings.revision));
+                    }
+                }
+                None => warn!("dropping Settings frame: this daemon runs from its config file"),
+            },
+            ChannelFrame::Status(_) => {
+                warn!("dropping Status frame from gateway (wrong direction)");
+            }
         }
     }
     info!("lanting outbound channel closed; outbound loop exiting");
-    Ok(())
+    Ok(Ended::Stopped)
 }
 
 /// A worker whose chat had nothing for this long ends; the next reply for
@@ -1068,6 +1210,15 @@ mod tests {
         assert_eq!(Target::of(&o).reply_to, None);
         o.in_reply_to = Some("om_1".into());
         assert_eq!(Target::of(&o).reply_to, Some("om_1"));
+    }
+
+    #[test]
+    fn the_build_says_it_runs_in_managed_mode() {
+        assert_eq!(capabilities().to_string(), r#"{"managed":1}"#);
+        let cli = Cli::try_parse_from(["lanting-channel-lark", "--capabilities"]).unwrap();
+        assert!(cli.capabilities);
+        let cli = Cli::try_parse_from(["lanting-channel-lark", "--config", "c.toml"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("c.toml")));
     }
 
     #[test]

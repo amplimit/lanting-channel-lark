@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 use tracing::{debug, info, warn};
 
 use crate::events::{Incoming, Taken};
+use crate::types::ChannelState;
 
 const ENDPOINT_PATH: &str = "/callback/ws/endpoint";
 
@@ -155,12 +156,14 @@ impl Frame {
     }
 }
 
-/// Where the long connection is opened from.
+/// Where the long connection is opened from, and where how it is doing
+/// goes.
 #[derive(Clone)]
 pub struct LongConnConfig {
     pub base_url: String,
     pub app_id: String,
     pub app_secret: String,
+    pub report: crate::managed::Report,
 }
 
 /// The settings Lark gives a client, in seconds.
@@ -229,20 +232,27 @@ pub async fn run(cfg: LongConnConfig, incoming: Incoming) {
     let mut settings = Settings::default();
     let mut failed = 0u32;
     let mut refused = 0u32;
+    cfg.report.link(ChannelState::Connecting, None);
     loop {
         match connect(&http, &cfg, &mut settings).await {
             Ok((ws, service)) => {
                 info!(lark = %cfg.base_url, "lark long connection open");
+                cfg.report.link(ChannelState::Connected, None);
                 failed = 0;
                 refused = 0;
                 let ended = session(ws, service, &mut settings, &incoming).await;
                 warn!(error = %ended, "lark long connection ended; opening it again");
+                cfg.report.link(ChannelState::Connecting, None);
             }
             Err(e) => {
-                if e.downcast_ref::<Refused>().is_some() {
+                let state = if e.downcast_ref::<Refused>().is_some() {
                     refused = refused.saturating_add(1);
-                }
+                    ChannelState::AuthFailed
+                } else {
+                    ChannelState::Failed
+                };
                 warn!(error = %format!("{e:#}"), "lark long connection could not open");
+                cfg.report.link(state, Some(&format!("{e:#}")));
             }
         }
         let wait = next_wait(&settings, failed, refused);
