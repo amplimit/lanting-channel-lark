@@ -556,7 +556,13 @@ async fn pass_on(
             let parsed: ChannelFrame = match serde_json::from_str(&t) {
                 Ok(f) => f,
                 Err(e) => {
-                    warn!(error = %e, "lanting WS: malformed frame; skipping");
+                    // Not serde's text: it may quote the frame's values.
+                    warn!(
+                        category = ?e.classify(),
+                        line = e.line(),
+                        column = e.column(),
+                        "lanting WS: malformed frame; skipping"
+                    );
                     return Passed::On;
                 }
             };

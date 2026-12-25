@@ -59,10 +59,24 @@ const SETTINGS_WAIT_SAID: Duration = Duration::from_mins(1);
 const FAILED_WAIT: (Duration, Duration) = (Duration::from_secs(5), Duration::from_mins(5));
 const REFUSED_WAIT: (Duration, Duration) = (Duration::from_mins(5), Duration::from_mins(30));
 
-/// Whether the gateway asks for managed mode: `LANTING_MANAGED` set, and
-/// neither empty nor `0`.
-pub fn requested() -> bool {
-    std::env::var_os("LANTING_MANAGED").is_some_and(|v| !v.is_empty() && v != "0")
+/// Whether the gateway asks for managed mode: `LANTING_MANAGED` of `1` or
+/// `true`, in any case. `0`, `false`, empty or unset is not; anything else
+/// is an error.
+pub fn requested() -> Result<bool> {
+    requested_by(std::env::var_os("LANTING_MANAGED").as_deref())
+}
+
+fn requested_by(value: Option<&std::ffi::OsStr>) -> Result<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.to_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true") => Ok(true),
+        Some("" | "0" | "false") => Ok(false),
+        _ => bail!(
+            "LANTING_MANAGED must be 1 or true (managed), or 0, false or empty; got {value:?}"
+        ),
+    }
 }
 
 /// Who the daemon is and where the gateway is, from the environment.
@@ -219,16 +233,23 @@ impl Managed {
         }
     }
 
-    /// Take `settings` the gateway sent. One not newer, as a session opens
-    /// again, changes nothing: the status is said again, to that session.
-    /// A newer one that gives Lark's side as it runs is taken in place;
-    /// another is to be run with in a new process.
+    /// Take `settings` the gateway sent. An older one, or one of the same
+    /// revision that gives Lark's side as it runs, as a session opens again,
+    /// changes nothing: the status is said again, to that session. A newer
+    /// one that gives Lark's side as it runs is taken in place. Any other,
+    /// of the same revision too (its secret withheld before, given now), is
+    /// to be run with in a new process.
     pub fn take(&mut self, settings: &ChannelSettings) -> Taken {
-        if settings.revision <= self.revision {
+        if settings.revision < self.revision {
             self.report.again();
             return Taken::Same;
         }
-        if platform(settings, &self.hosts) == self.applied {
+        let given = platform(settings, &self.hosts);
+        if settings.revision == self.revision && given == self.applied {
+            self.report.again();
+            return Taken::Same;
+        }
+        if given == self.applied {
             info!(
                 revision = settings.revision,
                 "managed: the chat app's settings changed, not Lark's side of them"
@@ -359,10 +380,10 @@ impl Report {
         if !always && shown.sent.as_ref() == Some(&status) {
             return;
         }
-        if let Err(e) = reporter.tx.try_send(ChannelFrame::Status(status.clone())) {
-            warn!(error = %e, "managed: the status could not go to the gateway now");
+        match reporter.tx.try_send(ChannelFrame::Status(status.clone())) {
+            Ok(()) => shown.sent = Some(status),
+            Err(e) => warn!(error = %e, "managed: the status could not go to the gateway now"),
         }
-        shown.sent = Some(status);
     }
 }
 
@@ -841,6 +862,57 @@ mod tests {
     }
 
     #[test]
+    fn lanting_managed_is_1_or_true_and_not_0_false_empty_or_unset() {
+        use std::ffi::OsStr;
+        for on in ["1", "true", "TRUE", "True"] {
+            assert!(requested_by(Some(OsStr::new(on))).unwrap(), "{on}");
+        }
+        for off in ["", "0", "false", "FALSE"] {
+            assert!(!requested_by(Some(OsStr::new(off))).unwrap(), "{off:?}");
+        }
+        assert!(!requested_by(None).unwrap());
+        for neither in ["yes", "on", "2", " 1", "true "] {
+            assert!(
+                requested_by(Some(OsStr::new(neither))).is_err(),
+                "{neither:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_revision_with_the_secret_withheld_before_and_given_now_restarts() {
+        let (tx, _rx) = mpsc::channel(16);
+        let report = Report::new(tx, "sales", vec![], 3);
+        let mut withheld = settings(3, "cli_a1", "feishu");
+        withheld.secrets.clear();
+        withheld.withheld = Some("the gateway has no LANTING_AGE_KEY".into());
+        let mut managed = Managed::new(&withheld, Hosts::default(), report);
+        // A session opened again, the secret still withheld.
+        assert_eq!(managed.take(&withheld), Taken::Same);
+        // The gateway, started again with its key, gives the secret at the
+        // same revision.
+        assert_eq!(
+            managed.take(&settings(3, "cli_a1", "feishu")),
+            Taken::Restart
+        );
+    }
+
+    #[test]
+    fn a_status_that_could_not_go_is_sent_once_it_can() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let report = Report::new(tx, "sales", vec![], 7);
+        let states = |rx: &mut mpsc::Receiver<ChannelFrame>| {
+            sent(rx).into_iter().map(|s| s.state).collect::<Vec<_>>()
+        };
+        report.link(ChannelState::Connecting, None);
+        // The queue is full: not sent.
+        report.link(ChannelState::Connected, None);
+        assert_eq!(states(&mut rx), [ChannelState::Connecting]);
+        report.link(ChannelState::Connected, None);
+        assert_eq!(states(&mut rx), [ChannelState::Connected]);
+    }
+
+    #[test]
     fn newer_settings_are_taken_in_place_when_lark_s_side_is_the_same_and_else_restart() {
         let (tx, mut rx) = mpsc::channel(16);
         let report = Report::new(tx, "sales", vec![APP_SECRET.into()], 7);
@@ -871,6 +943,11 @@ mod tests {
         // An older one changes nothing.
         assert_eq!(managed.take(&settings(8, "cli_b2", "lark")), Taken::Same);
         assert_eq!(sent(&mut rx)[0].revision, Some(9));
+        // The same revision with Lark's side otherwise: a restart.
+        assert_eq!(
+            managed.take(&settings(9, "cli_b2", "feishu")),
+            Taken::Restart
+        );
         // Lark's side otherwise: a restart.
         assert_eq!(
             managed.take(&settings(10, "cli_b2", "feishu")),

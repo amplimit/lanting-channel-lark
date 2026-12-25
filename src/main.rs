@@ -73,8 +73,8 @@ const DEFAULT_CONFIG: &str = "/etc/lanting-channel-lark/config.toml";
 struct Cli {
     /// Path to the daemon's TOML config file (see README); default
     /// `/etc/lanting-channel-lark/config.toml`. Without it, and with
-    /// `LANTING_MANAGED` set, the daemon runs in managed mode: the gateway
-    /// gives it its settings.
+    /// `LANTING_MANAGED=1` (or `true`), the daemon runs in managed mode: the
+    /// gateway gives it its settings.
     #[arg(long, env = "LANTING_LARK_CONFIG")]
     config: Option<PathBuf>,
     /// Where the daemon keeps the last reply it delivered, to resume from
@@ -82,7 +82,7 @@ struct Cli {
     /// `StateDirectory`, else next to the config file.
     #[arg(long, env = "LANTING_LARK_STATE")]
     state: Option<PathBuf>,
-    /// Print what this build can do, as JSON (`{"managed": 1}`: it runs in
+    /// Print what this build can do, as JSON (`{"managed":1}`: it runs in
     /// managed mode), and exit.
     #[arg(long)]
     capabilities: bool,
@@ -101,9 +101,15 @@ async fn main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     init_tracing();
+    let managed = managed::requested()?;
     match cli.config {
-        None if managed::requested() => managed::main(cli.state).await,
+        None if managed => managed::main(cli.state).await,
         config => {
+            if managed {
+                warn!(
+                    "LANTING_MANAGED is set, but so is a config file: running from the config file"
+                );
+            }
             let config = config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
             from_config(cli.state, &config).await?;
             Ok(ExitCode::SUCCESS)
@@ -115,9 +121,6 @@ async fn main() -> Result<ExitCode> {
 async fn from_config(state: Option<PathBuf>, path: &Path) -> Result<()> {
     let cfg =
         Config::load(path).with_context(|| format!("loading config from {}", path.display()))?;
-    if managed::requested() {
-        warn!("LANTING_MANAGED is set, but so is a config file: running from the config file");
-    }
     info!(
         config = %path.display(),
         gateway = %cfg.lanting_gateway,
