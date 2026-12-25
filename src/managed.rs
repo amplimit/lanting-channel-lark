@@ -74,7 +74,8 @@ fn requested_by(value: Option<&std::ffi::OsStr>) -> Result<bool> {
         Some("1" | "true") => Ok(true),
         Some("" | "0" | "false") => Ok(false),
         _ => bail!(
-            "LANTING_MANAGED must be 1 or true (managed), or 0, false or empty; got {value:?}"
+            "LANTING_MANAGED must be 1 or true (managed), or 0, false or empty; got {:?}",
+            value.to_string_lossy()
         ),
     }
 }
