@@ -400,14 +400,15 @@ async fn lanting_outbound_loop(
                 warn!("dropping Resume frame from gateway (wrong direction)");
             }
             ChannelFrame::Ping => warn!("Ping from gateway not yet handled; ignoring"),
-            ChannelFrame::Settings(settings) => match managed.as_mut() {
-                Some(managed) => {
+            ChannelFrame::Settings(settings) => {
+                if let Some(managed) = managed.as_mut() {
                     if managed.take(&settings) == managed::Taken::Restart {
                         return Ok(Ended::Settings(settings.revision));
                     }
+                } else {
+                    warn!("dropping Settings frame: this daemon runs from its config file");
                 }
-                None => warn!("dropping Settings frame: this daemon runs from its config file"),
-            },
+            }
             ChannelFrame::Status(_) => {
                 warn!("dropping Status frame from gateway (wrong direction)");
             }

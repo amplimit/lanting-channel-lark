@@ -969,7 +969,28 @@ mod tests {
     #[cfg(unix)]
     type Socket = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
     #[cfg(unix)]
-    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Callback, ErrorResponse, Request, Response,
+    };
+
+    /// What the upgrade named: its URI and adapter token.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Upgrade(Arc<Mutex<(String, String)>>);
+
+    #[cfg(unix)]
+    impl Callback for Upgrade {
+        fn on_request(self, req: &Request, resp: Response) -> Result<Response, ErrorResponse> {
+            let token = req
+                .headers()
+                .get("X-Adapter-Token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            *self.0.lock().unwrap() = (req.uri().to_string(), token);
+            Ok(resp)
+        }
+    }
 
     /// A gateway on a Unix socket, the daemon started in managed mode
     /// against it: the daemon's connection, the upgrade's URI and token, and
@@ -1000,24 +1021,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let upgrade: Arc<Mutex<(String, String)>> = Arc::default();
-        let seen = Arc::clone(&upgrade);
-        let ws = tokio_tungstenite::accept_hdr_async(
-            stream,
-            move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-                let token = req
-                    .headers()
-                    .get("X-Adapter-Token")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                *seen.lock().unwrap() = (req.uri().to_string(), token);
-                Ok(resp)
-            },
-        )
-        .await
-        .unwrap();
-        let upgrade = upgrade.lock().unwrap().clone();
+        let upgrade = Upgrade::default();
+        let ws = tokio_tungstenite::accept_hdr_async(stream, upgrade.clone())
+            .await
+            .unwrap();
+        let upgrade = upgrade.0.lock().unwrap().clone();
         let _ = std::fs::remove_dir_all(&dir);
         (ws, upgrade, daemon)
     }
